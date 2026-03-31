@@ -172,6 +172,30 @@ impl BoundingBox {
     pub fn is_m_valid(&self) -> bool {
         self.m_range.is_some()
     }
+
+    /// Expands this bounding box to encompass `other`.
+    pub fn merge(&mut self, other: &BoundingBox) {
+        self.x_range.0 = f64::min(self.x_range.0, other.x_range.0);
+        self.x_range.1 = f64::max(self.x_range.1, other.x_range.1);
+        self.y_range.0 = f64::min(self.y_range.0, other.y_range.0);
+        self.y_range.1 = f64::max(self.y_range.1, other.y_range.1);
+
+        self.z_range = match (self.z_range, other.z_range) {
+            (Some((a_min, a_max)), Some((b_min, b_max))) => {
+                Some((f64::min(a_min, b_min), f64::max(a_max, b_max)))
+            }
+            (Some(z), None) | (None, Some(z)) => Some(z),
+            (None, None) => None,
+        };
+
+        self.m_range = match (self.m_range, other.m_range) {
+            (Some((a_min, a_max)), Some((b_min, b_max))) => {
+                Some((f64::min(a_min, b_min), f64::max(a_max, b_max)))
+            }
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (None, None) => None,
+        };
+    }
 }
 
 impl HeapSize for BoundingBox {
@@ -222,5 +246,28 @@ mod tests {
         assert_eq!(bbox_zm.get_mmax(), Some(20.0));
         assert!(bbox_zm.is_z_valid());
         assert!(bbox_zm.is_m_valid());
+    }
+
+    #[test]
+    fn test_bounding_box_merge() {
+        // Basic xy merge
+        let mut a = BoundingBox::new(0.0, 10.0, 0.0, 10.0);
+        let b = BoundingBox::new(-5.0, 15.0, 2.0, 8.0);
+        a.merge(&b);
+        assert_eq!(a, BoundingBox::new(-5.0, 15.0, 0.0, 10.0));
+
+        // Merge introduces z from other
+        let mut a = BoundingBox::new(0.0, 10.0, 0.0, 10.0);
+        let b = BoundingBox::new(0.0, 10.0, 0.0, 10.0).with_zrange(1.0, 5.0);
+        a.merge(&b);
+        assert_eq!(a.get_zmin(), Some(1.0));
+        assert_eq!(a.get_zmax(), Some(5.0));
+
+        // Merge two z ranges
+        let mut a = BoundingBox::new(0.0, 10.0, 0.0, 10.0).with_zrange(1.0, 5.0);
+        let b = BoundingBox::new(0.0, 10.0, 0.0, 10.0).with_zrange(-1.0, 3.0);
+        a.merge(&b);
+        assert_eq!(a.get_zmin(), Some(-1.0));
+        assert_eq!(a.get_zmax(), Some(5.0));
     }
 }

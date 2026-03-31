@@ -65,6 +65,59 @@ impl GeospatialStatistics {
     pub fn bounding_box(&self) -> Option<&BoundingBox> {
         self.bbox.as_ref()
     }
+
+    /// Merges `other` into this instance.
+    ///
+    /// Bounding boxes are expanded to encompass both, and geometry types are unioned.
+    pub fn merge(&mut self, other: &GeospatialStatistics) {
+        match (&mut self.bbox, &other.bbox) {
+            (Some(a), Some(b)) => a.merge(b),
+            (None, Some(b)) => self.bbox = Some(b.clone()),
+            _ => {}
+        }
+
+        match (&mut self.geospatial_types, &other.geospatial_types) {
+            (Some(a), Some(b)) => {
+                for &t in b {
+                    if !a.contains(&t) {
+                        a.push(t);
+                    }
+                }
+                a.sort();
+            }
+            (None, Some(b)) => self.geospatial_types = Some(b.clone()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_geospatial_statistics_merge() {
+        let mut a = GeospatialStatistics::new(
+            Some(BoundingBox::new(0.0, 10.0, 0.0, 10.0)),
+            Some(vec![1]),
+        );
+        let b = GeospatialStatistics::new(
+            Some(BoundingBox::new(-5.0, 15.0, 2.0, 8.0)),
+            Some(vec![1, 3]),
+        );
+        a.merge(&b);
+        assert_eq!(
+            a.bounding_box().unwrap(),
+            &BoundingBox::new(-5.0, 15.0, 0.0, 10.0)
+        );
+        assert_eq!(a.geospatial_types().unwrap(), &vec![1, 3]);
+
+        // Merge into empty
+        let mut empty = GeospatialStatistics::new(None, None);
+        empty.merge(&b);
+        assert_eq!(empty.bounding_box(), b.bounding_box());
+        assert_eq!(empty.geospatial_types(), b.geospatial_types());
+    }
 }
 
 impl HeapSize for GeospatialStatistics {
