@@ -46,6 +46,7 @@ use crate::data_type::private::ParquetValueType;
 use crate::data_type::*;
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::thrift::PageStatistics;
+use crate::geospatial::statistics::GeospatialStatistics;
 use crate::util::bit_util::FromBytes;
 
 pub(crate) mod private {
@@ -89,6 +90,7 @@ macro_rules! statistics_new_func {
             max: $vtype,
             distinct: Option<u64>,
             nulls: Option<u64>,
+            geo_statistics: Option<GeospatialStatistics>,
             is_deprecated: bool,
         ) -> Self {
             Statistics::$stat(ValueStatistics::new(
@@ -96,6 +98,7 @@ macro_rules! statistics_new_func {
                 max,
                 distinct,
                 nulls,
+                geo_statistics,
                 is_deprecated,
             ))
         }
@@ -190,6 +193,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| data[0] != 0),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT32 => Statistics::int32(
@@ -197,6 +201,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| i32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT64 => Statistics::int64(
@@ -204,6 +209,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| i64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT96 => {
@@ -228,13 +234,14 @@ pub(crate) fn from_thrift_page_stats(
                     } else {
                         None
                     };
-                    Statistics::int96(min, max, distinct_count, null_count, old_format)
+                    Statistics::int96(min, max, distinct_count, null_count, None, old_format)
                 }
                 Type::FLOAT => Statistics::float(
                     min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::DOUBLE => Statistics::double(
@@ -242,6 +249,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::BYTE_ARRAY => Statistics::ByteArray(
@@ -250,6 +258,7 @@ pub(crate) fn from_thrift_page_stats(
                         max.map(ByteArray::from),
                         distinct_count,
                         null_count,
+                        None, // TODO
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -261,6 +270,7 @@ pub(crate) fn from_thrift_page_stats(
                         max.map(ByteArray::from).map(FixedLenByteArray::from),
                         distinct_count,
                         null_count,
+                        None, // TODO
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -297,6 +307,7 @@ pub(crate) fn page_stats_to_thrift(stats: Option<&Statistics>) -> Option<PageSta
         min_value: None,
         is_max_value_exact: None,
         is_min_value_exact: None,
+        geo_statistics: None,
     };
 
     // Get min/max if set.
@@ -366,6 +377,7 @@ impl Statistics {
         max: Option<T>,
         distinct_count: Option<u64>,
         null_count: Option<u64>,
+        geo_statistics: Option<GeospatialStatistics>,
         is_deprecated: bool,
     ) -> Self {
         Self::from(ValueStatistics::new(
@@ -373,6 +385,7 @@ impl Statistics {
             max,
             distinct_count,
             null_count,
+            geo_statistics,
             is_deprecated,
         ))
     }
@@ -458,6 +471,11 @@ impl Statistics {
         statistics_enum_func![self, max_is_exact]
     }
 
+    /// Returns the [`GeospatialStatistics`] in the statistics, if known.
+    pub fn geo_statistics_opt(&self) -> Option<&GeospatialStatistics> {
+        statistics_enum_func![self, geo_statistics_opt]
+    }
+
     /// Returns slice of bytes that represent min value, if min value is known.
     pub fn min_bytes_opt(&self) -> Option<&[u8]> {
         statistics_enum_func![self, min_bytes_opt]
@@ -512,6 +530,8 @@ pub struct ValueStatistics<T> {
     distinct_count: Option<u64>,
     null_count: Option<u64>,
 
+    geo_statistics: Option<GeospatialStatistics>,
+
     // Whether or not the min or max values are exact, or truncated.
     is_max_value_exact: bool,
     is_min_value_exact: bool,
@@ -532,6 +552,7 @@ impl<T> ValueStatistics<T> {
         max: Option<T>,
         distinct_count: Option<u64>,
         null_count: Option<u64>,
+        geo_statistics: Option<GeospatialStatistics>,
         is_min_max_deprecated: bool,
     ) -> Self {
         Self {
@@ -541,6 +562,7 @@ impl<T> ValueStatistics<T> {
             max,
             distinct_count,
             null_count,
+            geo_statistics,
             is_min_max_deprecated,
             is_min_max_backwards_compatible: is_min_max_deprecated,
         }
@@ -614,6 +636,11 @@ impl<T> ValueStatistics<T> {
     /// Returns null count.
     pub fn null_count_opt(&self) -> Option<u64> {
         self.null_count
+    }
+
+    /// Returns the [`GeospatialStatistics`] in the statistics, if known.
+    pub fn geo_statistics_opt(&self) -> Option<&GeospatialStatistics> {
+        self.geo_statistics.as_ref()
     }
 
     /// Returns `true` if statistics were created using old min/max fields.
@@ -702,7 +729,7 @@ mod tests {
 
     #[test]
     fn test_statistics_min_max_bytes() {
-        let stats = Statistics::int32(Some(-123), Some(234), None, Some(1), false);
+        let stats = Statistics::int32(Some(-123), Some(234), None, Some(1), None, false);
         assert_eq!(stats.min_bytes_opt(), Some((-123).as_bytes()));
         assert_eq!(stats.max_bytes_opt(), Some(234.as_bytes()));
 
@@ -711,6 +738,7 @@ mod tests {
             Some(ByteArray::from(vec![3, 4, 5])),
             None,
             Some(1),
+            None,
             true,
         );
         assert_eq!(stats.min_bytes_opt().unwrap(), &[1, 2, 3]);
@@ -729,6 +757,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
 
         from_thrift_page_stats(Type::INT32, Some(thrift_stats)).unwrap();
@@ -745,14 +774,14 @@ mod tests {
 
     #[test]
     fn test_statistics_debug() {
-        let stats = Statistics::int32(Some(1), Some(12), None, Some(12), true);
+        let stats = Statistics::int32(Some(1), Some(12), None, Some(12), None, true);
         assert_eq!(
             format!("{stats:?}"),
             "Int32({min: Some(1), max: Some(12), distinct_count: None, null_count: Some(12), \
              min_max_deprecated: true, min_max_backwards_compatible: true, max_value_exact: true, min_value_exact: true})"
         );
 
-        let stats = Statistics::int32(None, None, None, Some(7), false);
+        let stats = Statistics::int32(None, None, None, Some(7), None, false);
         assert_eq!(
             format!("{stats:?}"),
             "Int32({min: None, max: None, distinct_count: None, null_count: Some(7), \
@@ -762,13 +791,13 @@ mod tests {
 
     #[test]
     fn test_statistics_display() {
-        let stats = Statistics::int32(Some(1), Some(12), None, Some(12), true);
+        let stats = Statistics::int32(Some(1), Some(12), None, Some(12), None, true);
         assert_eq!(
             format!("{stats}"),
             "{min: 1, max: 12, distinct_count: N/A, null_count: 12, min_max_deprecated: true, max_value_exact: true, min_value_exact: true}"
         );
 
-        let stats = Statistics::int64(None, None, None, Some(7), false);
+        let stats = Statistics::int64(None, None, None, Some(7), None, false);
         assert_eq!(
             format!("{stats}"),
             "{min: N/A, max: N/A, distinct_count: N/A, null_count: 7, min_max_deprecated: \
@@ -780,6 +809,7 @@ mod tests {
             Some(Int96::from(vec![2, 3, 4])),
             None,
             Some(3),
+            None,
             true,
         );
         assert_eq!(
@@ -794,6 +824,7 @@ mod tests {
                 Some(ByteArray::from(vec![2u8])),
                 Some(5),
                 Some(7),
+                None,
                 false,
             )
             .with_max_is_exact(false)
@@ -807,22 +838,22 @@ mod tests {
 
     #[test]
     fn test_statistics_partial_eq() {
-        let expected = Statistics::int32(Some(12), Some(45), None, Some(11), true);
+        let expected = Statistics::int32(Some(12), Some(45), None, Some(11), None, true);
 
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), true) == expected);
-        assert!(Statistics::int32(Some(11), Some(45), None, Some(11), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(44), None, Some(11), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(23), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), false) != expected);
+        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), None, true) == expected);
+        assert!(Statistics::int32(Some(11), Some(45), None, Some(11), None, true) != expected);
+        assert!(Statistics::int32(Some(12), Some(44), None, Some(11), None, true) != expected);
+        assert!(Statistics::int32(Some(12), Some(45), None, Some(23), None, true) != expected);
+        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), None, false) != expected);
 
         assert!(
-            Statistics::int32(Some(12), Some(45), None, Some(11), false)
-                != Statistics::int64(Some(12), Some(45), None, Some(11), false)
+            Statistics::int32(Some(12), Some(45), None, Some(11), None, false)
+                != Statistics::int64(Some(12), Some(45), None, Some(11), None, false)
         );
 
         assert!(
-            Statistics::boolean(Some(false), Some(true), None, None, true)
-                != Statistics::double(Some(1.2), Some(4.5), None, None, true)
+            Statistics::boolean(Some(false), Some(true), None, None, None, true)
+                != Statistics::double(Some(1.2), Some(4.5), None, None, None, true)
         );
 
         assert!(
@@ -831,10 +862,12 @@ mod tests {
                 Some(ByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
+                None,
                 true
             ) != Statistics::fixed_len_byte_array(
                 Some(ByteArray::from(vec![1, 2, 3]).into()),
                 Some(ByteArray::from(vec![1, 2, 3]).into()),
+                None,
                 None,
                 None,
                 true,
@@ -847,11 +880,13 @@ mod tests {
                 Some(ByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
+                None,
                 true,
             ) != Statistics::ByteArray(
                 ValueStatistics::new(
                     Some(ByteArray::from(vec![1, 2, 3])),
                     Some(ByteArray::from(vec![1, 2, 3])),
+                    None,
                     None,
                     None,
                     true,
@@ -866,11 +901,13 @@ mod tests {
                 Some(FixedLenByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
+                None,
                 true,
             ) != Statistics::FixedLenByteArray(
                 ValueStatistics::new(
                     Some(FixedLenByteArray::from(vec![1, 2, 3])),
                     Some(FixedLenByteArray::from(vec![1, 2, 3])),
+                    None,
                     None,
                     None,
                     true,
@@ -897,6 +934,7 @@ mod tests {
             Some(true),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::boolean(
@@ -904,6 +942,7 @@ mod tests {
             Some(true),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::boolean(
@@ -911,6 +950,7 @@ mod tests {
             Some(true),
             None,
             Some(0),
+            None,
             false,
         ));
         check_stats(Statistics::boolean(
@@ -918,6 +958,7 @@ mod tests {
             Some(true),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::boolean(
@@ -925,15 +966,17 @@ mod tests {
             Some(false),
             None,
             Some(7),
+            None,
             true,
         ));
-        check_stats(Statistics::boolean(None, None, None, Some(7), true));
+        check_stats(Statistics::boolean(None, None, None, Some(7), None, true));
 
         check_stats(Statistics::int32(
             Some(-100),
             Some(500),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::int32(
@@ -941,15 +984,17 @@ mod tests {
             Some(500),
             None,
             Some(0),
+            None,
             false,
         ));
-        check_stats(Statistics::int32(None, None, None, Some(7), true));
+        check_stats(Statistics::int32(None, None, None, Some(7), None, true));
 
         check_stats(Statistics::int64(
             Some(-100),
             Some(200),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::int64(
@@ -957,25 +1002,35 @@ mod tests {
             Some(200),
             None,
             Some(0),
+            None,
             false,
         ));
-        check_stats(Statistics::int64(None, None, None, Some(7), true));
+        check_stats(Statistics::int64(None, None, None, Some(7), None, true));
 
-        check_stats(Statistics::float(Some(1.2), Some(3.4), None, Some(7), true));
+        check_stats(Statistics::float(
+            Some(1.2),
+            Some(3.4),
+            None,
+            Some(7),
+            None,
+            true,
+        ));
         check_stats(Statistics::float(
             Some(1.2),
             Some(3.4),
             None,
             Some(0),
+            None,
             false,
         ));
-        check_stats(Statistics::float(None, None, None, Some(7), true));
+        check_stats(Statistics::float(None, None, None, Some(7), None, true));
 
         check_stats(Statistics::double(
             Some(1.2),
             Some(3.4),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::double(
@@ -983,24 +1038,34 @@ mod tests {
             Some(3.4),
             None,
             Some(0),
+            None,
             false,
         ));
-        check_stats(Statistics::double(None, None, None, Some(7), true));
+        check_stats(Statistics::double(None, None, None, Some(7), None, true));
 
         check_stats(Statistics::byte_array(
             Some(ByteArray::from(vec![1, 2, 3])),
             Some(ByteArray::from(vec![3, 4, 5])),
             None,
             Some(7),
+            None,
             true,
         ));
-        check_stats(Statistics::byte_array(None, None, None, Some(7), true));
+        check_stats(Statistics::byte_array(
+            None,
+            None,
+            None,
+            Some(7),
+            None,
+            true,
+        ));
 
         check_stats(Statistics::fixed_len_byte_array(
             Some(ByteArray::from(vec![1, 2, 3]).into()),
             Some(ByteArray::from(vec![3, 4, 5]).into()),
             None,
             Some(7),
+            None,
             true,
         ));
         check_stats(Statistics::fixed_len_byte_array(
@@ -1008,6 +1073,7 @@ mod tests {
             None,
             None,
             Some(7),
+            None,
             true,
         ));
     }
@@ -1050,6 +1116,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
         let err = from_thrift_page_stats(Type::BOOLEAN, Some(tstatistics)).unwrap_err();
         assert_eq!(
@@ -1088,6 +1155,7 @@ mod tests {
             max,
             distinct_count,
             null_count,
+            None,
             is_min_max_deprecated,
         ))
     }
@@ -1103,6 +1171,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
 
         let err = from_thrift_page_stats(Type::INT96, Some(thrift_stats.clone())).unwrap_err();
@@ -1131,7 +1200,7 @@ mod tests {
 
     #[test]
     fn test_generic_access() {
-        let stats = Statistics::int32(Some(12), Some(45), None, Some(11), false);
+        let stats = Statistics::int32(Some(12), Some(45), None, Some(11), None, false);
 
         match stats {
             Statistics::Int32(v) => {

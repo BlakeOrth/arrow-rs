@@ -86,6 +86,8 @@ pub struct BoundingBox {
     m_range: Option<(f64, f64)>,
 }
 
+impl Eq for BoundingBox {}
+
 impl BoundingBox {
     /// Creates a new bounding box with the specified coordinates.
     pub fn new(xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> Self {

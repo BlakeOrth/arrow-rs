@@ -113,11 +113,12 @@ struct Statistics<'a> {
    6: optional binary<'a> min_value;
    7: optional bool is_max_value_exact;
    8: optional bool is_min_value_exact;
+   9: optional GeospatialStatistics geo_statistics;
 }
 );
 
 thrift_struct!(
-struct BoundingBox {
+pub(crate) struct BoundingBox {
   1: required double xmin;
   2: required double xmax;
   3: required double ymin;
@@ -130,7 +131,7 @@ struct BoundingBox {
 );
 
 thrift_struct!(
-struct GeospatialStatistics {
+pub(crate) struct GeospatialStatistics {
   1: optional BoundingBox bbox;
   2: optional list<i32> geospatial_types;
 }
@@ -255,6 +256,7 @@ fn convert_stats(
                     max.map(|data| data[0] != 0),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT32 => FStatistics::int32(
@@ -262,6 +264,7 @@ fn convert_stats(
                     max.map(|data| i32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT64 => FStatistics::int64(
@@ -269,6 +272,7 @@ fn convert_stats(
                     max.map(|data| i64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::INT96 => {
@@ -285,13 +289,14 @@ fn convert_stats(
                     } else {
                         None
                     };
-                    FStatistics::int96(min, max, distinct_count, null_count, old_format)
+                    FStatistics::int96(min, max, distinct_count, null_count, None, old_format)
                 }
                 Type::FLOAT => FStatistics::float(
                     min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::DOUBLE => FStatistics::double(
@@ -299,6 +304,7 @@ fn convert_stats(
                     max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    None,
                     old_format,
                 ),
                 Type::BYTE_ARRAY => FStatistics::ByteArray(
@@ -307,6 +313,7 @@ fn convert_stats(
                         max.map(ByteArray::from),
                         distinct_count,
                         null_count,
+                        None, // TODO
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -318,6 +325,7 @@ fn convert_stats(
                         max.map(ByteArray::from).map(FixedLenByteArray::from),
                         distinct_count,
                         null_count,
+                        None, // TODO
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -990,6 +998,7 @@ pub(crate) struct PageStatistics {
    6: optional binary min_value;
    7: optional bool is_max_value_exact;
    8: optional bool is_min_value_exact;
+   9: optional GeospatialStatistics geo_statistics;
 }
 );
 
@@ -1852,6 +1861,7 @@ pub(crate) mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
         let decoded_none = super::convert_stats(&column_descr, Some(none_null_count))
             .unwrap()
@@ -1867,6 +1877,7 @@ pub(crate) mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
         let decoded_zero = super::convert_stats(&column_descr, Some(zero_null_count))
             .unwrap()

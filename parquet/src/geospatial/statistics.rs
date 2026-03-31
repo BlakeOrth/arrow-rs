@@ -41,7 +41,7 @@ use crate::{file::metadata::HeapSize, geospatial::bounding_box::BoundingBox};
 /// let bbox = BoundingBox::new(0.0, 0.0, 100.0, 100.0);
 /// let stats = GeospatialStatistics::new(Some(bbox), Some(vec![1, 2, 3]));
 /// ```
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct GeospatialStatistics {
     bbox: Option<BoundingBox>,
     geospatial_types: Option<Vec<i32>>,

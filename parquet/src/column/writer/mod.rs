@@ -966,6 +966,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max.into()),
                         stats.distinct_count(),
                         stats.null_count_opt(),
+                        None, // TODO
                         backwards_compatible_min_max,
                     )
                     .with_max_is_exact(!did_truncate_max)
@@ -989,6 +990,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max.into()),
                         stats.distinct_count(),
                         stats.null_count_opt(),
+                        None, // TODO
                         backwards_compatible_min_max,
                     )
                     .with_max_is_exact(!did_truncate_max)
@@ -1022,6 +1024,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max),
                         None,
                         Some(self.page_metrics.num_page_nulls),
+                        None, // TODO
                         false,
                     ),
                 )
@@ -1207,6 +1210,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                 self.column_metrics.max_column_value.clone(),
                 self.column_metrics.column_distinct_count,
                 Some(self.column_metrics.num_column_nulls),
+                None, // TODO
                 false,
             )
             .with_backwards_compatible_min_max(backwards_compatible_min_max)
@@ -1224,6 +1228,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                     self.column_metrics.definition_level_histogram.take(),
                 );
 
+            // TODO: good reference for getting stats
             if let Some(geo_stats) = self.encoder.flush_geospatial_statistics() {
                 builder = builder.set_geo_statistics(geo_stats);
             }
