@@ -331,6 +331,8 @@ pub(crate) fn page_stats_to_thrift(stats: Option<&Statistics>) -> Option<PageSta
     thrift_stats.is_min_value_exact = min_exact;
     thrift_stats.is_max_value_exact = max_exact;
 
+    thrift_stats.geo_statistics = stats.geo_statistics_opt().map(Into::into);
+
     Some(thrift_stats)
 }
 
@@ -1103,6 +1105,31 @@ mod tests {
         let thrift_stats = page_stats_to_thrift(Some(&statistics)).unwrap();
         assert_eq!(thrift_stats.distinct_count, Some(100));
         assert_eq!(thrift_stats.null_count, None); // can' store u64 max --> null
+    }
+
+    #[test]
+    fn test_geo_stats_to_thrift() {
+        use crate::geospatial::bounding_box::BoundingBox;
+
+        let geo = GeospatialStatistics::new(
+            Some(BoundingBox::new(1.0, 10.0, 2.0, 20.0)),
+            Some(vec![1, 3]),
+        );
+        let stats = Statistics::byte_array(None, None, None, Some(0), Some(geo), false);
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+
+        let thrift_geo = thrift_stats.geo_statistics.expect("should have geo stats");
+        let thrift_bbox = thrift_geo.bbox.expect("should have bbox");
+        assert_eq!(f64::from(thrift_bbox.xmin), 1.0);
+        assert_eq!(f64::from(thrift_bbox.xmax), 10.0);
+        assert_eq!(f64::from(thrift_bbox.ymin), 2.0);
+        assert_eq!(f64::from(thrift_bbox.ymax), 20.0);
+        assert_eq!(thrift_geo.geospatial_types, Some(vec![1, 3]));
+
+        // Without geo stats, field should be None
+        let stats_no_geo = Statistics::byte_array(None, None, None, Some(0), None, false);
+        let thrift_no_geo = page_stats_to_thrift(Some(&stats_no_geo)).unwrap();
+        assert!(thrift_no_geo.geo_statistics.is_none());
     }
 
     #[test]

@@ -1688,6 +1688,30 @@ impl WriteThrift for crate::geospatial::statistics::GeospatialStatistics {
 use crate::geospatial::statistics::GeospatialStatistics as RustGeospatialStatistics;
 write_thrift_field!(RustGeospatialStatistics, FieldType::Struct);
 
+impl From<&crate::geospatial::bounding_box::BoundingBox> for BoundingBox {
+    fn from(bbox: &crate::geospatial::bounding_box::BoundingBox) -> Self {
+        Self {
+            xmin: bbox.get_xmin().into(),
+            xmax: bbox.get_xmax().into(),
+            ymin: bbox.get_ymin().into(),
+            ymax: bbox.get_ymax().into(),
+            zmin: bbox.get_zmin().map(Into::into),
+            zmax: bbox.get_zmax().map(Into::into),
+            mmin: bbox.get_mmin().map(Into::into),
+            mmax: bbox.get_mmax().map(Into::into),
+        }
+    }
+}
+
+impl From<&crate::geospatial::statistics::GeospatialStatistics> for GeospatialStatistics {
+    fn from(geo: &crate::geospatial::statistics::GeospatialStatistics) -> Self {
+        Self {
+            bbox: geo.bounding_box().map(Into::into),
+            geospatial_types: geo.geospatial_types().cloned(),
+        }
+    }
+}
+
 // struct BoundingBox {
 //   1: required double xmin;
 //   2: required double xmax;
