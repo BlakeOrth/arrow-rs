@@ -20,7 +20,7 @@ mod test {
     //! Tests for Geometry and Geography logical types that require the arrow
     //! and/or geospatial features enabled
 
-    use std::{fs::File, iter::zip, sync::Arc};
+    use std::{fs::File, iter::zip, slice, sync::Arc};
 
     use arrow_array::{ArrayRef, BinaryArray, RecordBatch, create_array};
     use arrow_schema::{DataType, Field, Schema, SchemaRef, extension::ExtensionType as _};
@@ -30,13 +30,13 @@ mod test {
             ArrowSchemaConverter, ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder,
             arrow_writer::ArrowWriterOptions,
         },
-        basic::{EdgeInterpolationAlgorithm, LogicalType},
-        column::reader::ColumnReader,
+        basic::{EdgeInterpolationAlgorithm, LogicalType, PageType},
+        column::{page::PageReader as _, reader::ColumnReader},
         data_type::{ByteArray, ByteArrayType},
         file::{
             metadata::{ParquetMetaData, RowGroupMetaData},
-            properties::{EnabledStatistics, WriterProperties},
-            reader::{FileReader, SerializedFileReader},
+            properties::{EnabledStatistics, ReaderProperties, WriterProperties},
+            reader::{FileReader, SerializedFileReader, SerializedPageReader},
             writer::SerializedFileWriter,
         },
         geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics},
@@ -431,5 +431,112 @@ mod test {
                 .map(|maybe_xy| maybe_xy.map(|(x, y)| wkb_point_xy(x, y))),
         );
         Arc::new(array)
+    }
+
+    #[test]
+    fn test_page_level_geo_stats_roundtrip() {
+        // Write points with small page size to force multiple pages
+        let values: Vec<ByteArray> = vec![
+            wkb_point_xy(1.0, 2.0).into(),
+            wkb_point_xy(3.0, 4.0).into(),
+            wkb_point_xy(10.0, 20.0).into(),
+            wkb_point_xy(30.0, 40.0).into(),
+        ];
+        let def_levels = [1i16; 4];
+
+        let schema = parquet_schema_geometry();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_write_page_header_statistics(true)
+            .set_data_page_row_count_limit(2)
+            .set_dictionary_enabled(false)
+            .build();
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut writer =
+            SerializedFileWriter::new(&mut buf, schema.root_schema_ptr(), Arc::new(props)).unwrap();
+
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        let typed = col.typed::<ByteArrayType>();
+        // Write one row at a time to trigger page breaks at row_count_limit
+        for (val, def) in values.iter().zip(def_levels.iter()) {
+            typed
+                .write_batch(slice::from_ref(val), Some(slice::from_ref(def)), None)
+                .unwrap();
+        }
+        col.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+
+        // Read back page-level stats
+        let buf_bytes = Bytes::from(buf);
+        let reader = SerializedFileReader::new(buf_bytes.clone()).unwrap();
+        let rg_meta = &reader.metadata().row_groups()[0];
+        let col_meta = rg_meta.column(0);
+
+        // Column-level geo stats should be the merge of all pages
+        let col_geo = col_meta
+            .geo_statistics()
+            .expect("column should have geo stats");
+        assert_eq!(
+            col_geo.bounding_box().unwrap(),
+            &BoundingBox::new(1.0, 30.0, 2.0, 40.0)
+        );
+        assert_eq!(col_geo.geospatial_types().unwrap(), &vec![1]);
+
+        // Read individual pages and check per-page geo stats
+        let reader_props = Arc::new(
+            ReaderProperties::builder()
+                .set_read_page_statistics(true)
+                .build(),
+        );
+        let mut page_reader = SerializedPageReader::new_with_properties(
+            Arc::new(buf_bytes.clone()),
+            col_meta,
+            rg_meta.num_rows() as usize,
+            None,
+            reader_props,
+        )
+        .unwrap();
+
+        let mut page_geo_stats = Vec::new();
+        while let Some(page) = page_reader.get_next_page().unwrap() {
+            if page.page_type() != PageType::DATA_PAGE {
+                continue;
+            }
+            match page.statistics() {
+                Some(stats) => page_geo_stats.push(stats.geo_statistics_opt().cloned()),
+                None => page_geo_stats.push(None),
+            }
+        }
+
+        // Should have at least 2 pages (4 rows, 2 per page)
+        assert!(
+            page_geo_stats.len() >= 2,
+            "Expected multiple pages, got {}",
+            page_geo_stats.len()
+        );
+
+        // Each page should have geo stats with geometry type 1 (Point)
+        for (i, geo) in page_geo_stats.iter().enumerate() {
+            let geo = geo
+                .as_ref()
+                .unwrap_or_else(|| panic!("Page {i} missing geo stats"));
+            assert!(geo.bounding_box().is_some(), "Page {i} missing bbox");
+            assert_eq!(
+                geo.geospatial_types().unwrap(),
+                &vec![1],
+                "Page {i} geometry types"
+            );
+        }
+
+        // Page 1: points (1,2) and (3,4)
+        let page1_bbox = page_geo_stats[0].as_ref().unwrap().bounding_box().unwrap();
+        assert_eq!(*page1_bbox, BoundingBox::new(1.0, 3.0, 2.0, 4.0));
+
+        // Page 2: points (10,20) and (30,40)
+        let page2_bbox = page_geo_stats[1].as_ref().unwrap().bounding_box().unwrap();
+        assert_eq!(*page2_bbox, BoundingBox::new(10.0, 30.0, 20.0, 40.0));
     }
 }

@@ -65,7 +65,7 @@ fn encoded_meta(is_nullable: bool, has_lists: bool) -> Vec<u8> {
         .map(|t| Arc::new(SchemaDescriptor::new(Arc::new(t))))
         .unwrap();
 
-    let stats = Statistics::float(Some(rng.random()), Some(rng.random()), None, Some(0), false);
+    let stats = Statistics::float(Some(rng.random()), Some(rng.random()), None, Some(0), None, false);
 
     let (var_size, rep_hist, def_hist) = match (is_nullable, has_lists) {
         (true, true) => {

@@ -113,11 +113,12 @@ struct Statistics<'a> {
    6: optional binary<'a> min_value;
    7: optional bool is_max_value_exact;
    8: optional bool is_min_value_exact;
+   9: optional GeospatialStatistics geo_statistics;
 }
 );
 
 thrift_struct!(
-struct BoundingBox {
+pub(crate) struct BoundingBox {
   1: required double xmin;
   2: required double xmax;
   3: required double ymin;
@@ -130,7 +131,7 @@ struct BoundingBox {
 );
 
 thrift_struct!(
-struct GeospatialStatistics {
+pub(crate) struct GeospatialStatistics {
   1: optional BoundingBox bbox;
   2: optional list<i32> geospatial_types;
 }
@@ -147,41 +148,13 @@ struct SizeStatistics {
 fn convert_geo_stats(
     stats: Option<GeospatialStatistics>,
 ) -> Option<Box<crate::geospatial::statistics::GeospatialStatistics>> {
-    stats.map(|st| {
-        let bbox = convert_bounding_box(st.bbox);
-        let geospatial_types: Option<Vec<i32>> = st.geospatial_types.filter(|v| !v.is_empty());
-        Box::new(crate::geospatial::statistics::GeospatialStatistics::new(
-            bbox,
-            geospatial_types,
-        ))
-    })
+    stats.map(|st| Box::new(st.into()))
 }
 
-fn convert_bounding_box(
-    bbox: Option<BoundingBox>,
-) -> Option<crate::geospatial::bounding_box::BoundingBox> {
-    bbox.map(|bb| {
-        let mut newbb = crate::geospatial::bounding_box::BoundingBox::new(
-            bb.xmin.into(),
-            bb.xmax.into(),
-            bb.ymin.into(),
-            bb.ymax.into(),
-        );
-
-        newbb = match (bb.zmin, bb.zmax) {
-            (Some(zmin), Some(zmax)) => newbb.with_zrange(zmin.into(), zmax.into()),
-            // If either None or mismatch, leave it as None and don't error
-            _ => newbb,
-        };
-
-        newbb = match (bb.mmin, bb.mmax) {
-            (Some(mmin), Some(mmax)) => newbb.with_mrange(mmin.into(), mmax.into()),
-            // If either None or mismatch, leave it as None and don't error
-            _ => newbb,
-        };
-
-        newbb
-    })
+pub(crate) fn convert_geo_stats_unboxed(
+    stats: Option<GeospatialStatistics>,
+) -> Option<crate::geospatial::statistics::GeospatialStatistics> {
+    stats.map(Into::into)
 }
 
 /// Create a [`crate::file::statistics::Statistics`] from a thrift [`Statistics`] object.
@@ -192,6 +165,9 @@ fn convert_stats(
     use crate::file::statistics::Statistics as FStatistics;
     Ok(match thrift_stats {
         Some(stats) => {
+            // Extract geo statistics before borrowing other fields
+            let geo_statistics = convert_geo_stats_unboxed(stats.geo_statistics);
+
             // Generic null count.
             let null_count = stats
                 .null_count
@@ -255,6 +231,7 @@ fn convert_stats(
                     max.map(|data| data[0] != 0),
                     distinct_count,
                     null_count,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT32 => FStatistics::int32(
@@ -262,6 +239,7 @@ fn convert_stats(
                     max.map(|data| i32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT64 => FStatistics::int64(
@@ -269,6 +247,7 @@ fn convert_stats(
                     max.map(|data| i64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT96 => {
@@ -285,13 +264,14 @@ fn convert_stats(
                     } else {
                         None
                     };
-                    FStatistics::int96(min, max, distinct_count, null_count, old_format)
+                    FStatistics::int96(min, max, distinct_count, null_count, geo_statistics.clone(), old_format)
                 }
                 Type::FLOAT => FStatistics::float(
                     min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::DOUBLE => FStatistics::double(
@@ -299,6 +279,7 @@ fn convert_stats(
                     max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::BYTE_ARRAY => FStatistics::ByteArray(
@@ -307,6 +288,7 @@ fn convert_stats(
                         max.map(ByteArray::from),
                         distinct_count,
                         null_count,
+                        geo_statistics.clone(),
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -318,6 +300,7 @@ fn convert_stats(
                         max.map(ByteArray::from).map(FixedLenByteArray::from),
                         distinct_count,
                         null_count,
+                        geo_statistics,
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -990,6 +973,7 @@ pub(crate) struct PageStatistics {
    6: optional binary min_value;
    7: optional bool is_max_value_exact;
    8: optional bool is_min_value_exact;
+   9: optional GeospatialStatistics geo_statistics;
 }
 );
 
@@ -1679,6 +1663,56 @@ impl WriteThrift for crate::geospatial::statistics::GeospatialStatistics {
 use crate::geospatial::statistics::GeospatialStatistics as RustGeospatialStatistics;
 write_thrift_field!(RustGeospatialStatistics, FieldType::Struct);
 
+impl From<&crate::geospatial::bounding_box::BoundingBox> for BoundingBox {
+    fn from(bbox: &crate::geospatial::bounding_box::BoundingBox) -> Self {
+        Self {
+            xmin: bbox.get_xmin().into(),
+            xmax: bbox.get_xmax().into(),
+            ymin: bbox.get_ymin().into(),
+            ymax: bbox.get_ymax().into(),
+            zmin: bbox.get_zmin().map(Into::into),
+            zmax: bbox.get_zmax().map(Into::into),
+            mmin: bbox.get_mmin().map(Into::into),
+            mmax: bbox.get_mmax().map(Into::into),
+        }
+    }
+}
+
+impl From<BoundingBox> for crate::geospatial::bounding_box::BoundingBox {
+    fn from(bb: BoundingBox) -> Self {
+        let mut result = Self::new(
+            bb.xmin.into(),
+            bb.xmax.into(),
+            bb.ymin.into(),
+            bb.ymax.into(),
+        );
+        if let (Some(zmin), Some(zmax)) = (bb.zmin, bb.zmax) {
+            result = result.with_zrange(zmin.into(), zmax.into());
+        }
+        if let (Some(mmin), Some(mmax)) = (bb.mmin, bb.mmax) {
+            result = result.with_mrange(mmin.into(), mmax.into());
+        }
+        result
+    }
+}
+
+impl From<GeospatialStatistics> for crate::geospatial::statistics::GeospatialStatistics {
+    fn from(st: GeospatialStatistics) -> Self {
+        let bbox = st.bbox.map(Into::into);
+        let geospatial_types = st.geospatial_types.filter(|v| !v.is_empty());
+        Self::new(bbox, geospatial_types)
+    }
+}
+
+impl From<&crate::geospatial::statistics::GeospatialStatistics> for GeospatialStatistics {
+    fn from(geo: &crate::geospatial::statistics::GeospatialStatistics) -> Self {
+        Self {
+            bbox: geo.bounding_box().map(Into::into),
+            geospatial_types: geo.geospatial_types().cloned(),
+        }
+    }
+}
+
 // struct BoundingBox {
 //   1: required double xmin;
 //   2: required double xmax;
@@ -1852,6 +1886,7 @@ pub(crate) mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
         let decoded_none = super::convert_stats(&column_descr, Some(none_null_count))
             .unwrap()
@@ -1867,6 +1902,7 @@ pub(crate) mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            geo_statistics: None,
         };
         let decoded_zero = super::convert_stats(&column_descr, Some(zero_null_count))
             .unwrap()

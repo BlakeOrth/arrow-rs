@@ -46,6 +46,7 @@ use crate::file::properties::{
     EnabledStatistics, WriterProperties, WriterPropertiesPtr, WriterVersion,
 };
 use crate::file::statistics::{Statistics, ValueStatistics};
+use crate::geospatial::statistics::GeospatialStatistics;
 use crate::schema::types::{ColumnDescPtr, ColumnDescriptor};
 
 pub(crate) mod encoder;
@@ -269,6 +270,7 @@ struct ColumnMetrics<T: Default> {
     variable_length_bytes: Option<i64>,
     repetition_level_histogram: Option<LevelHistogram>,
     definition_level_histogram: Option<LevelHistogram>,
+    geo_statistics: Option<GeospatialStatistics>,
 }
 
 impl<T: Default> ColumnMetrics<T> {
@@ -793,10 +795,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             // from page statistics
             // If can't get the page statistics, ignore this column/offset index for this column chunk
             match &page_statistics {
-                None => {
-                    self.column_index_builder.to_invalid();
-                }
-                Some(stat) => {
+                Some(stat) if stat.min_opt().is_some() && stat.max_opt().is_some() => {
                     // Check if min/max are still ascending/descending across pages
                     let new_min = stat.min_opt().unwrap();
                     let new_max = stat.max_opt().unwrap();
@@ -844,6 +843,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                             self.page_metrics.num_page_nulls as i64,
                         );
                     }
+                }
+                _ => {
+                    self.column_index_builder.to_invalid();
                 }
             }
         }
@@ -966,6 +968,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max.into()),
                         stats.distinct_count(),
                         stats.null_count_opt(),
+                        stats.geo_statistics_opt().cloned(),
                         backwards_compatible_min_max,
                     )
                     .with_max_is_exact(!did_truncate_max)
@@ -989,6 +992,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max.into()),
                         stats.distinct_count(),
                         stats.null_count_opt(),
+                        stats.geo_statistics_opt().cloned(),
                         backwards_compatible_min_max,
                     )
                     .with_max_is_exact(!did_truncate_max)
@@ -1010,6 +1014,15 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
 
         self.column_metrics.num_column_nulls += self.page_metrics.num_page_nulls;
 
+        // Flush per-page geospatial statistics and merge into column-level
+        let page_geo_stats = self.encoder.flush_geospatial_statistics().map(|s| *s);
+        if let Some(ref geo_stats) = page_geo_stats {
+            match &mut self.column_metrics.geo_statistics {
+                Some(col_geo) => col_geo.merge(geo_stats),
+                None => self.column_metrics.geo_statistics = Some(geo_stats.clone()),
+            }
+        }
+
         let page_statistics = match (values_data.min_value, values_data.max_value) {
             (Some(min), Some(max)) => {
                 // Update chunk level statistics
@@ -1022,10 +1035,21 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(max),
                         None,
                         Some(self.page_metrics.num_page_nulls),
+                        page_geo_stats.clone(),
                         false,
                     ),
                 )
             }
+            // Geospatial columns have no min/max but may have geo stats
+            _ if page_geo_stats.is_some() => (self.statistics_enabled == EnabledStatistics::Page)
+                .then_some(ValueStatistics::new(
+                    None,
+                    None,
+                    None,
+                    Some(self.page_metrics.num_page_nulls),
+                    page_geo_stats,
+                    false,
+                )),
             _ => None,
         };
 
@@ -1207,6 +1231,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                 self.column_metrics.max_column_value.clone(),
                 self.column_metrics.column_distinct_count,
                 Some(self.column_metrics.num_column_nulls),
+                self.column_metrics.geo_statistics.clone(),
                 false,
             )
             .with_backwards_compatible_min_max(backwards_compatible_min_max)
@@ -1224,8 +1249,8 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                     self.column_metrics.definition_level_histogram.take(),
                 );
 
-            if let Some(geo_stats) = self.encoder.flush_geospatial_statistics() {
-                builder = builder.set_geo_statistics(geo_stats);
+            if let Some(geo_stats) = self.column_metrics.geo_statistics.take() {
+                builder = builder.set_geo_statistics(Box::new(geo_stats));
             }
         }
 
@@ -4258,6 +4283,63 @@ mod tests {
         fn close(&mut self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[cfg(feature = "geospatial")]
+    #[test]
+    fn test_page_level_geo_stats() {
+        use crate::data_type::ByteArrayType;
+        use crate::geospatial::bounding_box::BoundingBox;
+        use parquet_geospatial::testing::wkb_point_xy;
+
+        // Build a Geometry column descriptor
+        let tpe = SchemaType::primitive_type_builder("geom", crate::basic::Type::BYTE_ARRAY)
+            .with_logical_type(Some(LogicalType::Geometry { crs: None }))
+            .build()
+            .unwrap();
+        let descr = Arc::new(ColumnDescriptor::new(
+            Arc::new(tpe),
+            1,
+            0,
+            ColumnPath::from("geom"),
+        ));
+
+        // Use small page size to force multiple pages
+        let props: WriterPropertiesPtr = Arc::new(
+            WriterProperties::builder()
+                .set_data_page_row_count_limit(2)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .build(),
+        );
+
+        let page_writer = get_test_page_writer();
+        let column_writer = get_column_writer(descr, props, page_writer);
+        let mut writer = get_typed_column_writer::<ByteArrayType>(column_writer);
+
+        // Write 4 points across 2 pages (2 rows per page)
+        let values: Vec<ByteArray> = vec![
+            wkb_point_xy(1.0, 2.0).into(),
+            wkb_point_xy(3.0, 4.0).into(),
+            wkb_point_xy(10.0, 20.0).into(),
+            wkb_point_xy(30.0, 40.0).into(),
+        ];
+        let def_levels = vec![1i16; 4];
+        writer.write_batch(&values, Some(&def_levels), None).unwrap();
+
+        let result = writer.close().unwrap();
+
+        // Column-level geo stats should be the merge of all page bboxes
+        let geo_stats = result.metadata.geo_statistics().expect("should have geo stats");
+        let bbox = geo_stats.bounding_box().expect("should have bbox");
+        assert_eq!(*bbox, BoundingBox::new(1.0, 30.0, 2.0, 40.0));
+
+        // Column-level statistics on the metadata should also carry the geo stats
+        let col_stats = result.metadata.statistics().expect("should have statistics");
+        let col_geo = col_stats.geo_statistics_opt().expect("should have geo stats in Statistics");
+        assert_eq!(
+            col_geo.bounding_box().unwrap(),
+            &BoundingBox::new(1.0, 30.0, 2.0, 40.0)
+        );
     }
 
     /// Write data into parquet using [`get_test_page_writer`] and [`get_test_column_writer`] and returns generated statistics.

@@ -2510,6 +2510,7 @@ fn missing_null_counts_as_zero() {
         max,
         distinct_count,
         null_count,
+        None,
         is_min_max_deprecated,
     ));
     let (arrow_schema, parquet_schema) = bool_arrow_and_parquet_schema();
