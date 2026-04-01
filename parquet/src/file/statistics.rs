@@ -128,6 +128,10 @@ pub(crate) fn from_thrift_page_stats(
 ) -> Result<Option<Statistics>> {
     Ok(match thrift_stats {
         Some(stats) => {
+            // Extract geo statistics before consuming other fields
+            let geo_statistics =
+                crate::file::metadata::thrift::convert_geo_stats_unboxed(stats.geo_statistics);
+
             // Generic null count.
             let null_count = stats
                 .null_count
@@ -193,7 +197,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| data[0] != 0),
                     distinct_count,
                     null_count,
-                    None,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT32 => Statistics::int32(
@@ -201,7 +205,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| i32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
-                    None,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT64 => Statistics::int64(
@@ -209,7 +213,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| i64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
-                    None,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::INT96 => {
@@ -234,14 +238,14 @@ pub(crate) fn from_thrift_page_stats(
                     } else {
                         None
                     };
-                    Statistics::int96(min, max, distinct_count, null_count, None, old_format)
+                    Statistics::int96(min, max, distinct_count, null_count, geo_statistics.clone(), old_format)
                 }
                 Type::FLOAT => Statistics::float(
                     min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
                     distinct_count,
                     null_count,
-                    None,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::DOUBLE => Statistics::double(
@@ -249,7 +253,7 @@ pub(crate) fn from_thrift_page_stats(
                     max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
                     distinct_count,
                     null_count,
-                    None,
+                    geo_statistics.clone(),
                     old_format,
                 ),
                 Type::BYTE_ARRAY => Statistics::ByteArray(
@@ -258,7 +262,7 @@ pub(crate) fn from_thrift_page_stats(
                         max.map(ByteArray::from),
                         distinct_count,
                         null_count,
-                        None, // TODO
+                        geo_statistics.clone(),
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -270,7 +274,7 @@ pub(crate) fn from_thrift_page_stats(
                         max.map(ByteArray::from).map(FixedLenByteArray::from),
                         distinct_count,
                         null_count,
-                        None, // TODO
+                        geo_statistics,
                         old_format,
                     )
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
@@ -1077,6 +1081,21 @@ mod tests {
             Some(7),
             None,
             true,
+        ));
+
+        // Roundtrip with geo statistics
+        use crate::geospatial::bounding_box::BoundingBox;
+        let geo = GeospatialStatistics::new(
+            Some(BoundingBox::new(1.0, 10.0, 2.0, 20.0)),
+            Some(vec![1, 3]),
+        );
+        check_stats(Statistics::byte_array(
+            Some(ByteArray::from(vec![1u8])),
+            Some(ByteArray::from(vec![2u8])),
+            None,
+            Some(0),
+            Some(geo),
+            false,
         ));
     }
 
